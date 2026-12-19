@@ -1,0 +1,145 @@
+name: Build deepsek menu for VODKA 0.8.1
+on:
+  workflow_dispatch:
+    inputs:
+      build_launcher:
+        description: "Также собрать лаунчер из выбранной ветки"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Prepare menu sources without modifying the checkout
+        shell: python
+        run: |
+          import shutil, subprocess
+          from pathlib import Path
+          work = Path("menu-build")
+          work.mkdir()
+          plugin = Path("story-cheats/StoryCheats.cpp")
+          full = Path("vodka-0.8.1-deepsek.patch")
+          update = Path("deepsek-menu-update.patch")
+
+          def current(path):
+              if not path.is_file():
+                  return False
+              data = path.read_bytes()
+              return all(t in data for t in (b"Vehicle Spawner", b"Weapon Categories", b"selectRow", b"VK_F11"))
+
+          def apply(patch):
+              print("Applying", patch, flush=True)
+              data = patch.read_bytes().removeprefix(b"\xef\xbb\xbf").replace(b"\r\n", b"\n")
+              cmd = ["git", "apply", "--directory=menu-build", "--include=menu-build/story-cheats/*", "--include=menu-build/STORY-CHEATS.md"]
+              subprocess.run(cmd + ["--check", "-"], input=data, check=True)
+              subprocess.run(cmd + ["-"], input=data, check=True)
+
+          if current(plugin) or (plugin.exists() and update.exists()):
+              print("Using checked-in sources")
+              shutil.copytree("story-cheats", work / "story-cheats",
+                              ignore=shutil.ignore_patterns(".git", "build", "build-*", "out"))
+              if Path("STORY-CHEATS.md").exists():
+                  shutil.copy2("STORY-CHEATS.md", work)
+              if not current(plugin):
+                  apply(update)
+          elif full.is_file():
+              print("Using standalone patch in an empty build directory")
+              apply(full)
+          else:
+              raise SystemExit("Add vodka-0.8.1-deepsek.patch to the repository root.")
+          if not current(work / plugin):
+              raise SystemExit("Missing hierarchical menu. Check the patch version.")
+          for f in ("story-cheats/CMakeLists.txt", "story-cheats/StoryCheats.ini", "STORY-CHEATS.md"):
+              if not (work / f).is_file():
+                  raise SystemExit("Missing " + f)
+      - name: Test shield, menu navigation and SDK calls
+        working-directory: menu-build/story-cheats
+        run: |
+          g++ -std=c++17 test.cpp -o "$RUNNER_TEMP/shield-test"
+          "$RUNNER_TEMP/shield-test"
+          g++ -std=c++17 -Itests -Ivicehook/sdk/inc tests/integration.cpp -o "$RUNNER_TEMP/sdk-test"
+          "$RUNNER_TEMP/sdk-test"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tested-menu-${{ github.run_id }}
+          overwrite: true
+          path: menu-build/
+          if-no-files-found: error
+          retention-days: 1
+
+  windows:
+    needs: tests
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target-launcher
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: tested-menu-${{ github.run_id }}
+          path: menu-build
+      - name: Configure ViceHook and StoryCheats
+        run: cmake -S menu-build/story-cheats -B build-story -G "Visual Studio 17 2022" -A x64
+      - run: cmake --build build-story --config Release --parallel 2
+      - run: cmake --install build-story --config Release --prefix package
+      - uses: actions/setup-node@v4
+        if: inputs.build_launcher
+        with:
+          node-version: '24'
+      - name: Install launcher dependencies
+        if: inputs.build_launcher
+        working-directory: launcher
+        run: |
+          $pm = (Get-Content package.json -Raw | ConvertFrom-Json).packageManager
+          if (!$pm) { $pm = 'pnpm@11.21.0' }
+          if ($pm -notmatch '^pnpm@([0-9]+\.[0-9]+\.[0-9]+)(\+.*)?$') { throw "Unsupported package manager $pm" }
+          npm install --global "pnpm@$($Matches[1])"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pnpm install --frozen-lockfile
+      - name: Test and build frontend
+        if: inputs.build_launcher
+        working-directory: launcher
+        run: |
+          pnpm test
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pnpm run build
+      - name: Test and build launcher
+        if: inputs.build_launcher
+        working-directory: launcher/src-tauri
+        run: |
+          cargo test --locked --release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $bins = @(Get-ChildItem "$env:CARGO_TARGET_DIR\release" -Filter '*launcher.exe' -File)
+          if ($bins.Count -ne 1) { throw "Expected one launcher executable" }
+          Copy-Item $bins[0].FullName "$env:GITHUB_WORKSPACE\package\vodka-launcher.exe"
+      - name: Check package layout
+        run: |
+          Copy-Item menu-build/STORY-CHEATS.md package
+          if (Test-Path LICENSE) { Copy-Item LICENSE package }
+          $plugins = @(Get-ChildItem package/mods -Recurse -File -Filter StoryCheats.asi)
+          if ($plugins.Count -ne 1) { throw "Expected exactly one StoryCheats.asi" }
+          $files = @('package/mods/ViceHook.dll', 'package/StoryCheats.ini', $plugins[0].FullName)
+          if ('${{ inputs.build_launcher }}' -eq 'true') { $files += 'package/vodka-launcher.exe' }
+          foreach ($file in $files) {
+            if ((Get-Item -LiteralPath $file -ErrorAction Stop).Length -eq 0) { throw "Empty file $file" }
+          }
+          "Source commit $env:GITHUB_SHA" | Set-Content package/BUILD.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VODKA-0.8.1-Deepsek-Windows-x64
+          path: package/
+          if-no-files-found: error
