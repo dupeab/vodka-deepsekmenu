@@ -1,7 +1,11 @@
-name: Build deepsek menu for VODKA 0.8.1
+name: deepseek RU — исправленная сборка
 on:
   workflow_dispatch:
     inputs:
+      build_forge:
+        description: "Также собрать экспериментальный компонент DS2107"
+        type: boolean
+        default: false
       build_launcher:
         description: "Также собрать лаунчер из выбранной ветки"
         type: boolean
@@ -21,19 +25,21 @@ jobs:
       - name: Prepare menu sources without modifying the checkout
         shell: python
         run: |
-          import shutil, subprocess
+          import os, shutil, subprocess
           from pathlib import Path
           work = Path("menu-build")
           work.mkdir()
           plugin = Path("story-cheats/StoryCheats.cpp")
-          full = Path("vodka-0.8.1-deepsek.patch")
+          names = ("vodka-0.8.1-deepseek.patch", "vodka-0.8.1-deepsek.patch")
+          full = next((Path(n) for n in names if Path(n).is_file()), None)
+          print("Workflow RU-2. Commit:", os.getenv("GITHUB_SHA","local"))
           update = Path("deepsek-menu-update.patch")
 
           def current(path):
               if not path.is_file():
                   return False
               data = path.read_bytes()
-              return all(t in data for t in (b"Vehicle Spawner", b"Weapon Categories", b"selectRow", b"VK_F11"))
+              return all(t in data for t in (b"case Spawner:", b"case Categories:", b"selectRow", b"VK_F11"))
 
           def apply(patch):
               print("Applying", patch, flush=True)
@@ -42,21 +48,55 @@ jobs:
               subprocess.run(cmd + ["--check", "-"], input=data, check=True)
               subprocess.run(cmd + ["-"], input=data, check=True)
 
-          if current(plugin) or (plugin.exists() and update.exists()):
+          # Detect features by C++ symbols, independent of translated labels.
+          def has_ui(data):
+              return b"struct BlueGlass" in data and b"case WeatherMenu:" in data and b"case TeleportMenu:" in data
+
+          def localized(data):
+              return has_ui(data) and b"/utf-8" in data
+
+          def russian_tree():
+              cmake = Path("story-cheats/CMakeLists.txt")
+              return current(plugin) and cmake.is_file() and localized(plugin.read_bytes()+cmake.read_bytes())
+
+          if russian_tree() or (not full and plugin.is_file()):
               print("Using checked-in sources")
               shutil.copytree("story-cheats", work / "story-cheats",
                               ignore=shutil.ignore_patterns(".git", "build", "build-*", "out"))
-              if Path("STORY-CHEATS.md").exists():
+              if Path("STORY-CHEATS.md").is_file():
                   shutil.copy2("STORY-CHEATS.md", work)
               if not current(plugin):
+                  if not update.is_file():
+                      raise SystemExit("Old menu sources. Add " + names[0] + " to the branch root.")
                   apply(update)
-          elif full.is_file():
-              print("Using standalone patch in an empty build directory")
+          elif full:
               apply(full)
           else:
-              raise SystemExit("Add vodka-0.8.1-deepsek.patch to the repository root.")
-          if not current(work / plugin):
-              raise SystemExit("Missing hierarchical menu. Check the patch version.")
+              raise SystemExit("No menu sources. Add " + " or ".join(names) + " to the branch root.")
+
+          cpp = work / plugin
+          if not current(cpp):
+              raise SystemExit("StoryCheats.cpp lacks the Spawner / Categories navigation. Use the complete RU patch.")
+          def upgrade_if_needed(symbol, filename, path=cpp):
+              if symbol in path.read_bytes():
+                  return
+              patch = Path(filename)
+              if not patch.is_file():
+                  raise SystemExit("Missing " + filename + ". Use the full RU patch " + names[0] + " instead.")
+              apply(patch)
+
+          upgrade_if_needed(b"struct RideGroup", "deepsek-vehicles.patch")
+          upgrade_if_needed(b"bool loadCustom(", "deepsek-ds2107.patch")
+          upgrade_if_needed(b"sultanDS", "sultan-ds2107.patch")
+          upgrade_if_needed(b"case TeleportMenu:", "teleport-weather.patch")
+          upgrade_if_needed(b"struct BlueGlass", "deepseek-glass.patch")
+          upgrade_if_needed(b"/utf-8", "deepseek-ru.patch", work / "story-cheats/CMakeLists.txt")
+          if not current(cpp) or not has_ui(cpp.read_bytes()):
+              raise SystemExit("Incomplete menu sources after applying patches.")
+          print("RU-2: navigation, teleport, weather and UI found.")
+          for asset in ("pane.png", "crest.png", "focus.png"):
+              if not (work / "story-cheats/deepseek-ui" / asset).is_file():
+                  raise SystemExit("Missing texture: " + asset)
           for f in ("story-cheats/CMakeLists.txt", "story-cheats/StoryCheats.ini", "STORY-CHEATS.md"):
               if not (work / f).is_file():
                   raise SystemExit("Missing " + f)
@@ -126,13 +166,34 @@ jobs:
           $bins = @(Get-ChildItem "$env:CARGO_TARGET_DIR\release" -Filter '*launcher.exe' -File)
           if ($bins.Count -ne 1) { throw "Expected one launcher executable" }
           Copy-Item $bins[0].FullName "$env:GITHUB_WORKSPACE\package\vodka-launcher.exe"
+      - uses: actions/checkout@v4
+        if: inputs.build_forge
+        with:
+          repository: zexrox/vehicle-forge
+          path: forge-src/vehicle-forge
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: inputs.build_forge
+        with:
+          repository: zexrox/vise-forge
+          ref: vise-forge
+          path: forge-src/vise-forge
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        if: inputs.build_forge
+        with:
+          python-version: '3.12'
+      - name: Compile Vehicle Forge runtime and stage DS2107 models
+        if: inputs.build_forge
+        run: python DS2107/assemble.py forge-src package/DS2107
       - name: Check package layout
         run: |
           Copy-Item menu-build/STORY-CHEATS.md package
+          if (Test-Path TELEPORT-RU.txt) { Copy-Item TELEPORT-RU.txt package -Force }
           if (Test-Path LICENSE) { Copy-Item LICENSE package }
           $plugins = @(Get-ChildItem package/mods -Recurse -File -Filter StoryCheats.asi)
           if ($plugins.Count -ne 1) { throw "Expected exactly one StoryCheats.asi" }
-          $files = @('package/mods/ViceHook.dll', 'package/StoryCheats.ini', $plugins[0].FullName)
+          $files = @('package/mods/deepseek-ui/pane.png', 'package/mods/deepseek-ui/crest.png', 'package/mods/deepseek-ui/focus.png', 'package/mods/ViceHook.dll', 'package/StoryCheats.ini', $plugins[0].FullName)
           if ('${{ inputs.build_launcher }}' -eq 'true') { $files += 'package/vodka-launcher.exe' }
           foreach ($file in $files) {
             if ((Get-Item -LiteralPath $file -ErrorAction Stop).Length -eq 0) { throw "Empty file $file" }
@@ -140,6 +201,6 @@ jobs:
           "Source commit $env:GITHUB_SHA" | Set-Content package/BUILD.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: VODKA-0.8.1-Deepsek-Windows-x64
+          name: VODKA-0.8.1-deepseek-RU-Windows-x64
           path: package/
           if-no-files-found: error
