@@ -141,10 +141,10 @@ index 0000000..d93f993
 +install(FILES TELEPORT-RU.txt DESTINATION .)
 diff --git a/story-cheats/StoryCheats.cpp b/story-cheats/StoryCheats.cpp
 new file mode 100644
-index 0000000..7c9d3de
+index 0000000..f0385e8
 --- /dev/null
 +++ b/story-cheats/StoryCheats.cpp
-@@ -0,0 +1,863 @@
+@@ -0,0 +1,1090 @@
 +#include <windows.h>
 +#include <cstdio>
 +#include <cmath>
@@ -293,7 +293,7 @@ index 0000000..7c9d3de
 +
 +struct Trainer {
 +    enum Page { Home, PlayerMenu, VehicleMenu, TimeMenu, WeaponMenu, TeleportMenu, WeatherMenu,
-+                Spawner, Vehicles, Categories, Models };
++                Spawner, Vehicles, Categories, Models, Flight, Heroes, Tuning };
 +    Page page=Home;
 +    int pending=-1;
 +    bool spawning=false;
@@ -553,12 +553,15 @@ index 0000000..7c9d3de
 +    int rows() const {
 +        switch (page) {
 +        case Home: return 6;
-+        case PlayerMenu: return 5;
++        case PlayerMenu: return 7;
++        case Flight: return 2;
++        case Heroes: return 3;
++        case Tuning: return 6;
 +        case TeleportMenu: return 3;
 +        case WeatherMenu: return skyCount+2;
 +        case Spawner: return int(std::size(fleet));
 +        case Vehicles: return fleet[vehicleGroup].count;
-+        case VehicleMenu: return 5;
++        case VehicleMenu: return 6;
 +        case WeaponMenu: return 2;
 +        case Categories: return categories;
 +        case Models: return kWeapons[group].count;
@@ -671,8 +674,204 @@ index 0000000..7c9d3de
 +    inline static constexpr int rates[]={1,2,5,10};
 +    inline static constexpr int powers[]={1,2,3,5};
 +
++    Entity flyer{};
++    Vector3 air{};
++    bool wasFrozen=false, noCollision=false, toggleFlight=false, held[256]{};
++    int pace=1, tune=-1, hero=-1;
++    inline static constexpr int speeds[]={4,15,50,120};
++    void stopFlight() {
++        if (flyer.valid() && ENTITY::DOES_ENTITY_EXIST(flyer)) {
++            STREAMING::REQUEST_COLLISION_AT_COORD(air);
++            ENTITY::SET_ENTITY_COLLISION(flyer,!noCollision,TRUE,FALSE);
++            ENTITY::FREEZE_ENTITY_POSITION(flyer,wasFrozen);
++        }
++        flyer={};
++        toggleFlight=false;
++    }
++    static bool alive(Entity e) {
++        return e.valid() && ENTITY::DOES_ENTITY_EXIST(e) && !ENTITY::IS_ENTITY_DEAD(e);
++    }
++    void updateFlight() {
++        if (!toggleFlight && !flyer.valid()) return;
++        if (loading || travelCommand>=0 || hero>=0 || pending>=0 ||
++            (toggleFlight && flyer.valid()) || CAM::IS_SCREEN_FADED_OUT() ||
++            STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS()) return stopFlight();
++        toggleFlight=false;
++        Ped p=PLAYER::PLAYER_PED_ID();
++        if (!alive(p)) return stopFlight();
++        Entity e=PED::GET_VEHICLE_PED_IS_USING(p,FALSE);
++        if (!e.valid()) e=p;
++        if (!alive(e) || (flyer.valid() && e!=flyer)) return stopFlight();
++        if (!flyer.valid()) {
++            air=ENTITY::GET_ENTITY_COORDS(e,TRUE);
++            if (!finitePoint(air)) return;
++            flyer=e;
++            wasFrozen=ENTITY::_IS_ENTITY_FROZEN(e);
++            noCollision=ENTITY::GET_ENTITY_COLLISION_DISABLED(e);
++            ENTITY::FREEZE_ENTITY_POSITION(e,TRUE);
++            ENTITY::SET_ENTITY_COLLISION(e,FALSE,TRUE,FALSE);
++            ENTITY::SET_ENTITY_VELOCITY(e,Vector3{});
++            open=false;
++            showNotification("WASD · E вверх · Q вниз · Shift быстрее · F6 выход");
++        }
++        for (int k : {87,65,83,68,69,81,16,160,161}) blockGameKey(k);
++        Vector3 r=CAM::GET_GAMEPLAY_CAM_ROT(2);
++        float dt=MISC::GET_FRAME_TIME();
++        if (!open && finitePoint(r) && std::isfinite(dt) && dt>0) {
++            float yaw=r.z*.017453293f, pitch=r.x*.017453293f;
++            float f=float(held['W']-held['S']), s=float(held['D']-held['A']);
++            float dx=s*std::cos(yaw)-f*std::sin(yaw)*std::cos(pitch);
++            float dy=s*std::sin(yaw)+f*std::cos(yaw)*std::cos(pitch);
++            float dz=f*std::sin(pitch)+held['E']-held['Q'];
++            float len=std::sqrt(dx*dx+dy*dy+dz*dz);
++            float step=(dt>.1f?.1f:dt)*speeds[pace]*(held[16]||held[160]||held[161]?3:1);
++            if (len>1) step/=len;
++            air.x+=dx*step; air.y+=dy*step; air.z+=dz*step;
++        }
++        STREAMING::REQUEST_COLLISION_AT_COORD(air);
++        ENTITY::SET_ENTITY_COORDS(e,air,FALSE,FALSE,FALSE,FALSE,-1.f);
++    }
++
++    struct Paint { uint32_t ids[3]{}; };
++    Paint sample{}, backup{};
++    Vehicle painted{};
++    static Paint readPaint(Vehicle v) {
++        Paint p;
++        constexpr uint32_t slots[]={0xFDB508CBu,0x96853611u,0x32A87BF6u};
++        for (int i=0;i<3;i++) {
++            auto id=vh::invoke<uint32_t>(0x5F92584040AFFA8Bull,v,slots[i]);
++            if (id && vh::invoke<uint32_t>(0xAC7E989CA0303B7Aull,id)==slots[i]) p.ids[i]=id;
++        }
++        return p;
++    }
++    void updateTune() {
++        if (tune<0) return;
++        int cmd=tune; tune=-1;
++        Ped p=PLAYER::PLAYER_PED_ID();
++        if (!alive(p)) return;
++        Vehicle v=PED::GET_VEHICLE_PED_IS_USING(p,FALSE);
++        if (!alive(v)) return showNotification("Сначала сядьте в транспорт");
++        if (cmd==0) {
++            bool protect=VEHICLE::GET_VEHICLE_TYRES_CAN_BURST(v);
++            VEHICLE::SET_VEHICLE_TYRES_CAN_BURST(v,!protect);
++            return showNotification(protect?"Защита шин включена":"Защита шин отключена");
++        }
++        if (cmd==1) {
++            constexpr uint32_t nitro=0x587B20F4u;
++            uint32_t parts[512];
++            int n=getVehicleParts(v,parts,512);
++            if (n<0 || n>=512) return showNotification("Список деталей недоступен");
++            bool found=false;
++            for (int i=0;i<n;++i) if (parts[i]==nitro) found=true;
++            if (!(found?removeVehiclePart(v,nitro):addVehiclePart(v,nitro)))
++                return showNotification("Нитро недоступно");
++            return showNotification(found?"Запрос на снятие нитро":"Запрос на установку нитро");
++        }
++        if (cmd==5) return VEHICLE::SET_VEHICLE_DIRT_LEVEL(v,0.f);
++        Paint current=readPaint(v);
++        if (!current.ids[0]) return showNotification("Окраска недоступна");
++        if (cmd==2) { sample=current; return showNotification("Окраска сохранена"); }
++        if (cmd==3 && !sample.ids[0]) return showNotification("Сначала запомните окраску");
++        if (cmd==4 && painted!=v) return showNotification("Нет копии для этой машины");
++        if (cmd==3 && painted!=v) { painted=v; backup=current; }
++        Paint next=cmd==3?sample:backup;
++        bool ok=true;
++        for (int i=0;i<3;++i)
++            if (current.ids[i] && next.ids[i] && next.ids[i]!=current.ids[i])
++                if (!addVehiclePart(v,next.ids[i])) ok=false;
++        if (ok && cmd==4) painted={};
++        showNotification(ok?"Окраска отправлена на замену":"Не все цвета доступны");
++    }
++
++    Ped original{}, alternate{};
++    bool temporary=false;
++    inline static constexpr uint64_t leads[]={0xFBF1DAE41545B75Dull,0x6B13B6B43F959856ull};
++    static uint64_t model(Ped p) { return vh::invoke<uint64_t>(0x6DEF2C9A2589560Cull,p); }
++    static bool onFoot(Ped p) { return alive(p) && !PED::GET_VEHICLE_PED_IS_USING(p,FALSE).valid(); }
++    static void releaseCopy(Ped p) {
++        if (p.valid() && PLAYER::PLAYER_PED_ID()!=p && ENTITY::DOES_ENTITY_EXIST(p))
++            ENTITY::SET_PED_AS_NO_LONGER_NEEDED(reinterpret_cast<Any>(&p));
++    }
++    static bool transition() {
++        return CAM::IS_SCREEN_FADED_OUT() || STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS();
++    }
++    void switchHero(int cmd) {
++        Ped me=PLAYER::PLAYER_PED_ID();
++        if (transition() || !onFoot(me)) return showNotification("Дождитесь загрузки и выйдите из транспорта");
++        if (cmd<2 && model(me)==leads[cmd]) return showNotification("Этот герой уже выбран");
++        bool backToLead=original.valid();
++        Ped target{};
++        bool copy=false;
++        Vector3 pos=ENTITY::GET_ENTITY_COORDS(me,TRUE);
++        if (!finitePoint(pos)) return;
++        if (backToLead) {
++            if (me!=alternate || !onFoot(original) || (cmd<2 && model(original)!=leads[cmd]))
++                return showNotification("Исходный герой недоступен");
++            target=original;
++        } else {
++            if (cmd==2) return showNotification("Нет предыдущего героя");
++            auto key=leads[cmd];
++            target=PLAYER::VI_GET_SECONDARY_PLAYER_PED();
++            if (!onFoot(target) || model(target)!=key || ENTITY::_IS_ENTITY_FROZEN(target) ||
++                !PED::IS_PED_READY_TO_RENDER(target)) {
++                target={};
++                vh::invoke<void>(0x9DB903CF05D701C5ull,key,FALSE);
++                for (int i=0;i<240 && !vh::invoke<BOOL>(0x622A2E49ED7C4747ull,key);++i) WAIT(0);
++                Vector3 at=pos; at.x+=1.5f; at.z+=.5f;
++                copy=vh::invoke<BOOL>(0x622A2E49ED7C4747ull,key) && PLAYER::PLAYER_PED_ID()==me &&
++                    onFoot(me) && !transition() && spawnPed(key,at,ENTITY::GET_ENTITY_HEADING(me),&target);
++                vh::invoke<void>(0xD742B065B5269106ull,key);
++                if (!copy || !alive(target)) return showNotification("Не удалось создать героя");
++                ENTITY::SET_ENTITY_AS_MISSION_ENTITY(target,TRUE,TRUE);
++                ENTITY::SET_ENTITY_VISIBLE(target,TRUE);
++                for (int i=0;i<120 && alive(target) && !PED::IS_PED_READY_TO_RENDER(target);++i) WAIT(0);
++            }
++        }
++        if (!onFoot(target) || !PED::IS_PED_READY_TO_RENDER(target) ||
++            PLAYER::PLAYER_PED_ID()!=me || !onFoot(me) || transition()) {
++            if (copy) releaseCopy(target);
++            return showNotification("Персонаж пока недоступен");
++        }
++        _UNNAMED::_0x0AB768C90340657C(0,target,copy,FALSE,FALSE);
++        unsigned begin=MISC::GET_GAME_TIMER();
++        for (int i=0;i<240 && PLAYER::PLAYER_PED_ID()!=target &&
++             unsigned(MISC::GET_GAME_TIMER())-begin<1500;++i) WAIT(0);
++        if (PLAYER::PLAYER_PED_ID()!=target) {
++            if (copy) releaseCopy(target);
++            return showNotification("Игра отклонила смену героя");
++        }
++        if (alive(me)) {
++            if (applied&Immortal) {
++                ENTITY::SET_ENTITY_INVINCIBLE(me,FALSE);
++                ENTITY::SET_ENTITY_CAN_BE_DAMAGED(me,TRUE);
++            }
++            if (applied&NoStars) PLAYER::_SET_DISABLE_PLAYER_WANTED_LEVEL(me,FALSE);
++            if (ammoSet) WEAPON::SET_PED_INFINITE_AMMO_CLIP(me,FALSE);
++        }
++        shield.resetBaseline();
++        if (backToLead) {
++            if (temporary) releaseCopy(me);
++            original=alternate=Ped{}; temporary=false;
++        } else {
++            original=me; alternate=target; temporary=copy;
++        }
++        showNotification(backToLead?"Управление возвращено":copy?"Временная копия героя":"Герой выбран");
++    }
++    void updateHero() {
++        if (original.valid() && PLAYER::PLAYER_PED_ID()==original && !transition()) {
++            if (temporary) releaseCopy(alternate);
++            original=alternate=Ped{}; temporary=false;
++        }
++        if (hero<0) return;
++        int cmd=hero; hero=-1;
++        if (loading || pending>=0) return showNotification("Дождитесь загрузки");
++        spawning=true;
++        switchHero(cmd);
++        spawning=false;
++    }
++
 +    bool adjustable() const {
-+        return (page==VehicleMenu && row==3) || (page==TimeMenu && row==2);
++        return (page==Flight && row==1) || (page==VehicleMenu && row==3) || (page==TimeMenu && row==2);
 +    }
 +    void movePage(int dir) {
 +        if ((page!=Vehicles && page!=WeatherMenu) || rows()<=visible) { adjust(dir); return; }
@@ -683,7 +882,8 @@ index 0000000..7c9d3de
 +    }
 +    void adjust(int dir) {
 +        if (!adjustable()) return;
-+        if (page==VehicleMenu) power=(power+dir+4)%4;
++        if (page==Flight) pace=(pace+dir+4)%4;
++        else if (page==VehicleMenu) power=(power+dir+4)%4;
 +        else { rate=(rate+dir+4)%4; timing=false; elapsed=0; }
 +    }
 +    void selectRow() {
@@ -693,12 +893,20 @@ index 0000000..7c9d3de
 +        case TeleportMenu: travelCommand=row; break;
 +        case WeatherMenu: weatherCommand=row; break;
 +        case Home: enter(sections[row]); break;
-+        case PlayerMenu: activate(); break;
++        case PlayerMenu:
++            if (row==5) enter(Flight);
++            else if (row==6) enter(Heroes);
++            else activate();
++            break;
++        case Flight: toggleFlight=true; break;
++        case Heroes: if (!spawning) hero=row; break;
++        case Tuning: tune=row; break;
 +        case VehicleMenu:
 +            if (row==0) enter(Spawner);
 +            else if (row==1) repair=true;
 +            else if (row==2) automatic=!automatic;
 +            else if (row==4) boost=true;
++            else if (row==5) enter(Tuning);
 +            break;
 +        case Spawner: vehicleGroup=row; enter(Vehicles); break;
 +        case Vehicles:
@@ -790,14 +998,18 @@ index 0000000..7c9d3de
 +
 +    inline static constexpr const char* titles[]={
 +        "Главное меню","Персонаж","Транспорт","Время","Оружие","Телепортация","Погода",
-+        "Вызвать транспорт","Модели","Категории оружия"};
++        "Вызвать транспорт","Модели","Категории оружия","Оружие","Ноуклип","Смена героя","Тюнинг"};
 +    const char* label(int i) const {
-+        static constexpr const char* player[]={"Бессмертие","Пополнить броню","Бесконечная броня","Отключить розыск","Бесконечный меткий глаз"};
-+        static constexpr const char* vehicle[]={"Вызвать транспорт","Починить транспорт","Авторемонт","Мощность двигателя","Ускорение"};
++        static constexpr const char* player[]={"Бессмертие","Пополнить броню","Бесконечная броня","Отключить розыск","Бесконечный меткий глаз","Ноуклип","Смена героя"};
++        static constexpr const char* vehicle[]={"Вызвать транспорт","Починить транспорт","Авторемонт","Мощность двигателя","Ускорение","Тюнинг"};
++        static constexpr const char* tuning[]={"Защита шин","Установить / снять нитро","Запомнить окраску","Нанести окраску","Вернуть окраску","Помыть машину"};
 +        static constexpr const char* clock[]={"На час вперёд","На час назад","Скорость времени","Обычная скорость"};
 +        switch (page) {
 +        case TeleportMenu: return i==0 ? "К метке на карте" : i==1 ? "Вернуться назад" : "Отменить перемещение";
 +        case WeatherMenu: return i==0 ? "Вернуть смену погоды" : i==1 ? "Зафиксировать погоду" : skies[i-2].label;
++        case Flight: return i?"Скорость":"Свободный полёт";
++        case Heroes: return i==0?"Джейсон":i==1?"Люсия":"Вернуть героя";
++        case Tuning: return tuning[i];
 +        case Home: return titles[i+1];
 +        case PlayerMenu: return player[i];
 +        case VehicleMenu: return vehicle[i];
@@ -817,11 +1029,17 @@ index 0000000..7c9d3de
 +            if (i==0) return "";
 +            if (i==1) return lockedSky ? "Вкл" : "Выкл";
 +            return i-2==selectedSky ? "Выбрано" : "";
++        case Flight:
++            if (!i) return flyer.valid()?"Вкл":"Выкл";
++            std::snprintf(buf,sizeof buf,"‹  %d м/с  ›",speeds[pace]); return buf;
++        case Heroes: return i==2 && !original.valid()?"–":"";
++        case Tuning: return i==3 && !sample.ids[0]?"–":"";
 +        case PlayerMenu:
++            if (i>=5) return "›";
 +            if (i==4) return infiniteFocus ? "Вкл" : "Выкл";
 +            return i==1 ? "+100" : flags&(1u<<i) ? "Вкл" : "Выкл";
 +        case VehicleMenu:
-+            if (i==0) return "›";
++            if (i==0 || i==5) return "›";
 +            if (i==1) return "";
 +            if (i==2) return automatic ? "Вкл" : "Выкл";
 +            if (i==4) return "+15 м/с";
@@ -860,7 +1078,7 @@ index 0000000..7c9d3de
 +        int first=paged ? row/visible*visible : (row<shown ? 0 : row-shown+1);
 +        if (first+shown>n) shown=n-first;
 +        float bottom=top+step*shown+.008f;
-+        const bool extra=page==TeleportMenu || page==PlayerMenu || page==TimeMenu ||
++        const bool extra=page==Flight || page==Heroes || page==Tuning || page==TeleportMenu || page==PlayerMenu || page==TimeMenu ||
 +            page==WeatherMenu || page==Vehicles || adjustable();
 +        BlueGlass::layer(glass.pane,0,0,w,bottom+(extra?.084f:.053f),0x07172FE8);
 +        if (glass.crest>=0) drawImage(glass.crest,panelX+.012f,panelY+.018f,.016f,.028f,1.f);
@@ -880,7 +1098,10 @@ index 0000000..7c9d3de
 +        panelRect(.011f,bottom,w-.022f,.001f,0xBDD7FF33);
 +        if (extra) {
 +            const char* hint="";
-+            if (page==TeleportMenu)
++            if (page==Flight) hint=row?"F6   Полёт":"WASD · Q / E высота · Shift быстрее";
++            else if (page==Heroes) hint="Пешком · Вернитесь до сохранения";
++            else if (page==Tuning) hint="Для текущей машины";
++            else if (page==TeleportMenu)
 +                hint=loading ? "Загрузка карты…" : row==0 ? "Поставьте метку на суше" :
 +                    row==1 ? (hasReturn ? "К предыдущей точке" : "Нет сохранённой точки") : "Отмена во время загрузки";
 +            else if (page==WeatherMenu) hint=selectedSky<0 ? "Погода меняется сама" : skies[selectedSky].label;
@@ -911,6 +1132,7 @@ index 0000000..7c9d3de
 +
 +    void tick() {
 +        blockGameKey(VK_F11);
++        blockGameKey(0x75);
 +        if (open || swallowClose) {
 +            blockGameKey(VK_LEFT);
 +            blockGameKey(VK_RIGHT);
@@ -924,7 +1146,10 @@ index 0000000..7c9d3de
 +        if (open) draw();
 +        updateWeather();
 +        updateFocus();
++        updateFlight();
 +        updateTravel();
++        updateHero();
++        updateTune();
 +        if (!loading) spawnPending();
 +        updateOptions();
 +        if (!(flags & (Immortal | NoStars)) && !applied && !shield.infinite && !shield.points) return;
@@ -971,8 +1196,10 @@ index 0000000..7c9d3de
 +
 +static Trainer menu(0);
 +static void onKey(DWORD key, WORD, BYTE, BOOL, BOOL alt, BOOL wasDown, BOOL up) {
++    if (key<256) menu.held[key]=!up && !alt;
 +    if ((key==VK_ESCAPE || key==VK_BACK) && up) menu.swallowClose=false;
 +    if (up || wasDown || alt) return;
++    if (key==0x75) { if (!menu.spawning) menu.toggleFlight=true; return; }
 +    if (key==VK_F11) { menu.open=!menu.open; return; }
 +    if (!menu.open) return;
 +    switch (key) {
@@ -1022,13 +1249,24 @@ index 0000000..0b19e4e
 +NeverWanted=0
 diff --git a/story-cheats/TELEPORT-RU.txt b/story-cheats/TELEPORT-RU.txt
 new file mode 100644
-index 0000000..4f5e71f
+index 0000000..532f008
 --- /dev/null
 +++ b/story-cheats/TELEPORT-RU.txt
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,31 @@
 +deepseek • Русское меню
 +В архиве Windows перенесите папку mods целиком, включая mods/deepseek-ui с тремя текстурами. При отсутствии текстур используется упрощённая синяя тема.
-+В GitHub Actions запустите «deepseek RU-3 — погода и меткий глаз». Для ручного обновления предыдущих русских исходников используйте git apply weather-focus.patch. На чистом дереве применяйте только полный патч vodka-0.8.1-deepseek.patch.
++Распакуйте deepseek-RU4.zip в корень репозитория вместе с .github. В GitHub Actions запустите «deepseek RU-4 — тюнинг, ноуклип и смена героя». Скачайте Windows x64 из Artifacts.
++Для ручной установки на исходники RU-3 используйте git apply deepseek-ru4.patch. На чистом дереве применяйте только git apply vodka-0.8.1-deepseek.patch.
++
++F11 → Персонаж → Ноуклип
++F6 включает и выключает полёт пешком или на транспорте. WASD — движение относительно камеры, E вверх, Q вниз, Shift ускоряет втрое. Скорость меняется стрелками в меню. При открытом меню движение приостанавливается. Отключайте полёт у земли перед перезагрузкой плагина или выходом.
++
++F11 → Персонаж → Смена героя
++Сделайте отдельное сохранение. Выбирайте Джейсона или Люсию пешком вне сцен. Меню запрашивает управление напрямую, без проверки сюжетной доступности. Если второй персонаж недоступен, используется временная копия. Сюжетный прогресс не разблокируется. Игра может отклонить смену или вернуть управление сама. Перед миссией и сохранением выберите «Вернуть героя». Если исходный герой выгружен, загрузите отдельное сохранение.
++
++F11 → Транспорт → Тюнинг
++В машине можно переключить защиту шин, запросить установку или снятие нитро, помыть кузов. Доступность деталей зависит от машины и версии игры. Запомните окраску одной машины, пересядьте в другую и выберите «Нанести окраску». Копируются совместимые основные и дополнительные цвета. «Вернуть окраску» действует для последней перекрашенной машины в текущей сессии.
++Используйте ViceHook.dll из той же сборки, что и StoryCheats.asi.
 +
 +F11 → Персонаж → Бесконечный меткий глаз
 +Когда способность доступна, меню пополняет шкалу каждые 250 мс игрового времени. Активация способности остаётся ручной. Сюжетные ограничения сохраняются.
@@ -1938,10 +2176,10 @@ index 0000000..3d664ff
 +}
 diff --git a/story-cheats/tests/integration.cpp b/story-cheats/tests/integration.cpp
 new file mode 100644
-index 0000000..1bafe51
+index 0000000..aded88b
 --- /dev/null
 +++ b/story-cheats/tests/integration.cpp
-@@ -0,0 +1,319 @@
+@@ -0,0 +1,375 @@
 +// Exercise the supplied SDK wrappers with a simulated ViceHook host.
 +#include "../StoryCheats.cpp"
 +#include <cassert>
@@ -1960,6 +2198,7 @@ index 0000000..1bafe51
 +    ++spawned;
 +    return TRUE;
 +}
++bool refuse=false;
 +int frame, health, cleared, disabled, capped, invincible, protectedFrames;
 +void (*entry)();
 +KeyboardHandler handler;
@@ -1988,6 +2227,7 @@ index 0000000..1bafe51
 +void scriptRegister(HMODULE, void (*fn)()) { entry=fn; }
 +void scriptUnregister(HMODULE) { entry=nullptr; }
 +void scriptWait(DWORD) {
++    if (refuse) { now+=500; return; }
 +    if (++frame > 3) throw frame;
 +    health = frame == 1 ? 250 : health - 70;
 +}
@@ -2003,6 +2243,19 @@ index 0000000..1bafe51
 +float wind=-1.f;
 +float asFloat(uint64_t a) { float v; std::memcpy(&v,&a,4); return v; }
 +Vector3 origin{88,55,7,0}, marker{400,500,0,0}, landing{};
++int controlled=1, secondary=3, released=0;
++bool collision=true, locked=false, burst=true, nitro=false;
++uint32_t paint=123;
++BOOL spawnPed(uint64_t key,Vector3,float,Ped* p) {
++    assert(key==Trainer::leads[1]); p->a=4; return TRUE;
++}
++int getVehicleParts(Vehicle,uint32_t* ids,int) { ids[0]=0x587B20F4u; return nitro?1:0; }
++BOOL addVehiclePart(Vehicle,uint32_t id) {
++    if (id==0x587B20F4u) nitro=true;
++    else paint=id;
++    return TRUE;
++}
++BOOL removeVehiclePart(Vehicle,uint32_t id) { assert(id==0x587B20F4u); nitro=false; return TRUE; }
 +uint64_t* nativeCall() {
 +    result[0]=result[1]=0;
 +    switch(id) {
@@ -2064,7 +2317,24 @@ index 0000000..1bafe51
 +    case 0x494358BE0455E1F9ull: unlimited=args[2]!=0; break;
 +    case 0x4F1ED7B7E7660CD7ull: result[0]=args[2]; result[1]=args[3]; break;
 +    case 0x91D0AAF83DCF226Aull: break;
-+    case 0x6471F11FF69D8A77ull: result[0]=1; break;
++    case 0x20D007B80AB8D37Full: case 0xAD6886E212DF34E0ull:
++    case 0x18AFB44582A4E077ull: case 0xA7D6A859FDAD2D4Aull:
++    case 0xF7D1A79123E63D77ull: case 0x37B27ED0E86B4B03ull: break;
++    case 0xA848BFF0F7C2B682ull: result[0]=locked; break;
++    case 0x294E68AB82610485ull: locked=args[2]; break;
++    case 0xF0BA562555D0522Cull: result[0]=!collision; break;
++    case 0xF6BAC47309907DF6ull: collision=args[2]; break;
++    case 0xEB31C3C7A18DFDD6ull: {float f=.1f;std::memcpy(result,&f,4);break;}
++    case 0x04A118052839F2CCull: result[0]=burst; break;
++    case 0xCAEF901A142F5B16ull: burst=args[2]; break;
++    case 0x5F92584040AFFA8Bull: result[0]=args[2]==0xFDB508CBu?paint:0; break;
++    case 0xAC7E989CA0303B7Aull: result[0]=0xFDB508CBu; break;
++    case 0xDA47D31E9BE29968ull: result[0]=secondary; break;
++    case 0x273014C35F437051ull: result[0]=1; break;
++    case 0x6DEF2C9A2589560Cull: result[0]=Trainer::leads[args[0]!=1]; break;
++    case 0x0AB768C90340657Cull: assert(count==6 && args[3]==(args[1]==4));if (!refuse) controlled=int(args[1]);break;
++    case 0xC9AB631CDA6A22BDull: assert(reinterpret_cast<Ped*>(args[0])->a==4 && controlled!=4); ++released;break;
++    case 0x6471F11FF69D8A77ull: result[0]=controlled; break;
 +    case 0xD1F0E9882BD42914ull: result[0]=args[0]!=0; break;
 +    case 0x158C3F087DC97878ull: result[0]=health; break;
 +    case 0x742054EA53D89812ull: assert(count==7); health=int(args[2]); break;
@@ -2103,8 +2373,8 @@ index 0000000..1bafe51
 +    menu.tick(); assert(textureCount==3 && layers==6);
 +    press(VK_LEFT); press(VK_UP); assert(menu.row==5);
 +    press(VK_DOWN); press(VK_RETURN);
-+    assert(menu.page==Trainer::PlayerMenu && !menu.flags && menu.rows()==5);
-+    press(VK_UP); assert(menu.row==4);
++    assert(menu.page==Trainer::PlayerMenu && !menu.flags && menu.rows()==7);
++    press(VK_UP);press(VK_UP);press(VK_UP); assert(menu.row==4);
 +    press(VK_RETURN);menu.tick();assert(menu.infiniteFocus && !charges && !menu.flags);
 +    focusUnlocked=true;
 +    press(VK_F11);now=250;menu.tick();assert(charges==1 && !menu.open);
@@ -2113,13 +2383,13 @@ index 0000000..1bafe51
 +    press(VK_F11);press(VK_RETURN);now=750;menu.tick();
 +    assert(!menu.infiniteFocus && charges==2); now=0;
 +    press(VK_UP);assert(menu.row==3);
-+    press(VK_RETURN);press(VK_DOWN);press(VK_DOWN);press(VK_RETURN);
++    press(VK_RETURN);press(VK_DOWN);press(VK_DOWN);press(VK_DOWN);press(VK_DOWN);press(VK_RETURN);
 +    menu.tick();
 +    assert(menu.applied==(Immortal|NoStars));
-+    press(VK_RETURN);press(VK_UP);press(VK_UP);press(VK_RETURN);
++    press(VK_RETURN);press(VK_UP);press(VK_UP);press(VK_UP);press(VK_UP);press(VK_RETURN);
 +    menu.tick();
 +    assert(!menu.applied && restoredDamage && restoredWanted && uncapped);
-+    press(VK_DOWN);press(VK_DOWN);press(VK_DOWN);press(VK_RETURN);
++    press(VK_UP);press(VK_UP);press(VK_RETURN);
 +    assert(menu.shield.points==100);
 +    menu.shield.points=30;
 +    press(VK_RETURN);
@@ -2255,6 +2525,30 @@ index 0000000..1bafe51
 +    rejectSky=false;press(VK_RETURN);menu.tick();assert(modifier==7);
 +    modifier=42;press(VK_DOWN);press(VK_RETURN);menu.tick();assert(modifier==42);
 +    press(VK_BACK);press(VK_BACK); assert(!menu.open && !menu.depth);
++    menu=Trainer(0);
++    vehicleId=0;
++    press(0x75);menu.tick();assert(locked && !collision);
++    handler('W',1,0,0,0,0,0);menu.tick();assert(landing.y==origin.y+1.5f);
++    handler('W',1,0,0,0,1,1);press(0x75);menu.tick();assert(!locked && collision);
++    vehicleId=2; locked=true;collision=false;
++    press(0x75);menu.tick();vehicleId=0;menu.tick();assert(locked && !collision && !menu.flyer.valid());
++    locked=false;collision=true;
++    press(VK_F11);press(VK_RETURN);press(VK_UP);press(VK_RETURN);
++    assert(menu.page==Trainer::Heroes);
++    press(VK_DOWN);press(VK_RETURN);menu.tick();assert(controlled==3);
++    press(VK_DOWN);press(VK_RETURN);menu.tick();assert(controlled==1 && !released);
++    secondary=0;press(VK_UP);refuse=true;
++    press(VK_RETURN);menu.tick();assert(controlled==1 && released==1 && !menu.original.valid());
++    refuse=false;press(VK_RETURN);menu.tick();assert(controlled==4);
++    press(VK_DOWN);press(VK_RETURN);menu.tick();assert(controlled==1 && released==2);
++    press(VK_BACK);press(VK_BACK);press(VK_DOWN);press(VK_RETURN);press(VK_UP);press(VK_RETURN);
++    assert(menu.page==Trainer::Tuning);
++    vehicleId=2;press(VK_RETURN);menu.tick();assert(!burst);
++    press(VK_DOWN);press(VK_RETURN);menu.tick();assert(nitro);
++    press(VK_RETURN);menu.tick();assert(!nitro);
++    press(VK_DOWN);press(VK_RETURN);menu.tick();paint=456;
++    press(VK_DOWN);press(VK_RETURN);menu.tick();assert(paint==123);
++    press(VK_DOWN);press(VK_RETURN);menu.tick();assert(paint==456);
 +    DllMain(nullptr,DLL_PROCESS_DETACH,nullptr);
 +    for (auto bad : {"", "-1", "16", "1a", "1234"}) {
 +        options=bad;
